@@ -12,7 +12,9 @@ from telegram.ext import ApplicationHandlerStop, CallbackQueryHandler, CommandHa
 from database import Base, get_session
 import selfbot
 
-CHANNELS = [('@selfsaz_iran', 'https://t.me/selfsaz_iran'), ('@jagh_game', 'https://t.me/jagh_game')]
+DEFAULT_CHANNELS = [('@selfsaz_iran', 'https://t.me/selfsaz_iran'), ('@jagh_game', 'https://t.me/jagh_game')]
+CHANNELS = DEFAULT_CHANNELS   # (قدیمی) فقط برای سازگاری؛ لیست واقعی از get_channels() می‌آد و از پنل /support قابل تغییره
+MAX_CHANNELS = 5
 SUPPORT = '@escotch'
 CARD = '6219 8618 5116 0068'
 OWNER = 'ظریفی'
@@ -119,14 +121,63 @@ def set_setting(key, val):
     finally:
         s.close()
 
+# ---------- کانال‌های عضویت اجباری (از پنل /support قابل تنظیم) ----------
+# توی جدول تنظیمات با کلید «channels» ذخیره می‌شه. اگه هیچ‌وقت تنظیم نشده باشه، DEFAULT_CHANNELS استفاده می‌شه.
+# اگه خالی ذخیره بشه یعنی عضویت اجباری خاموشه.
+# فرمت: کانال عمومی «@name»، کانال خصوصی «-100123...|https://t.me/+xxxx»، با کاما جدا می‌شن (حداکثر ۲۰۰ حرف).
+_ch_cache = {'t': 0.0, 'v': None}
+
+def _parse_channels(raw):
+    out = []
+    for part in (raw or '').split(','):
+        part = part.strip()
+        if not part:
+            continue
+        if '|' in part:
+            chat, url = part.split('|', 1)
+            if chat.strip() and url.strip():
+                out.append((chat.strip(), url.strip()))
+        elif part.startswith('@'):
+            out.append((part, 'https://t.me/' + part[1:]))
+    return out
+
+def _dump_channels(chs):
+    parts = []
+    for chat, url in chs:
+        if str(chat).startswith('@') and url == 'https://t.me/' + str(chat)[1:]:
+            parts.append(str(chat))
+        else:
+            parts.append(f'{chat}|{url}')
+    return ','.join(parts)
+
+def get_channels():
+    now = time.time()
+    if _ch_cache['v'] is not None and now - _ch_cache['t'] < 20:
+        return list(_ch_cache['v'])
+    try:
+        raw = get_setting('channels', None)
+    except Exception:
+        return list(_ch_cache['v'] if _ch_cache['v'] is not None else DEFAULT_CHANNELS)
+    chs = list(DEFAULT_CHANNELS) if raw is None else _parse_channels(raw)
+    _ch_cache['t'] = now
+    _ch_cache['v'] = chs
+    return list(chs)
+
+def save_channels(chs):
+    set_setting('channels', _dump_channels(chs))
+    _ch_cache['v'] = None
+
+def _ch_label(ch, i):
+    return str(ch) if str(ch).startswith('@') else f'کانال خصوصی {i}'
+
 # ---------- دسترسی‌های پشتیبانی ----------
 # ادمین‌ها (ADMIN_IDS) همیشه همهٔ دسترسی‌ها رو دارن. پشتیبان‌های قدیمی (SUPPORT_IDS) دسترسی پایه دارن
 # و بقیه رو هر کس که دسترسی «مدیریت پشتیبان‌ها» داره می‌تونه تنظیم کنه.
 PERMS = (('receipts', 'رسیدها'), ('tickets', 'تیکت‌ها'), ('lookup', 'بررسی کاربر'), ('balance', 'تغییر الماس کاربر'),
          ('gift', 'کد هدیه'), ('discount', 'کد تخفیف'), ('price', 'قیمت الماس'), ('broadcast', 'پیام همگانی'),
-         ('memehelp', 'دستورات میم'), ('staff', 'مدیریت پشتیبان‌ها'))
+         ('channels', 'کانال اجباری'), ('memehelp', 'دستورات میم'), ('staff', 'مدیریت پشتیبان‌ها'))
 PERM_KEYS = [k for k, _ in PERMS]
-BASIC_PERMS = {'receipts', 'tickets', 'lookup', 'memehelp', 'broadcast', 'gift', 'discount'}
+BASIC_PERMS = {'receipts', 'tickets', 'lookup', 'memehelp', 'broadcast', 'gift', 'discount', 'channels'}
 NEW_STAFF_PERMS = {'receipts', 'tickets'}
 
 def _staff_row(uid):
@@ -362,12 +413,13 @@ def home_kb():
     if ar: rows.append(ar)
     return KB(rows)
 def join_kb():
-    rows=[[B('عضویت در '+ch, url=url)] for ch,url in CHANNELS]
+    rows=[[B('عضویت در '+_ch_label(ch,i), url=url)] for i,(ch,url) in enumerate(get_channels(),1)]
     rows.append([B('✅ عضو شدم',callback_data='shop:check')]); return KB(rows)
 async def is_member(bot,uid):
-    for ch,_ in CHANNELS:
+    for ch,_ in get_channels():
         try:
-            m=await bot.get_chat_member(ch,uid)
+            chat_ref=int(ch) if str(ch).lstrip('-').isdigit() else ch
+            m=await bot.get_chat_member(chat_ref,uid)
             if m.status in ('left','kicked'): return False
         except Exception:
             return False
@@ -659,7 +711,7 @@ async def start(update,context):
         except: pass
     wallet(u.id,ref)
     if not await is_member(context.bot,u.id):
-        await update.effective_message.reply_text('برای استفاده از ربات، اول عضو هر دو کانال شو و بعد «عضو شدم» رو بزن.',reply_markup=join_kb()); return
+        await update.effective_message.reply_text('برای استفاده از ربات، اول عضو کانال‌های زیر شو و بعد «عضو شدم» رو بزن.',reply_markup=join_kb()); return
     until, trial_new = start_trial(u.id) if TRIAL_ENABLED else (None, False)
     awarded = award_referral(u.id)
     if awarded:
@@ -759,7 +811,7 @@ async def _buy_screen(bot, chat_id, context, n):
 async def callback(update,context,_q=None,_data=None):
     q=_q or update.callback_query; uid=q.from_user.id; data=_data or q.data or ''; await q.answer()
     if data=='shop:check':
-        if not await is_member(context.bot,uid): await show_panel(q, 'هنوز عضویت هر دو کانال تأیید نشده؛ بعد از عضویت دوباره بزن.',reply_markup=join_kb()); return
+        if not await is_member(context.bot,uid): await show_panel(q, 'هنوز عضویت کانال‌ها تأیید نشده؛ بعد از عضویت دوباره بزن.',reply_markup=join_kb()); return
         until, trial_new = start_trial(uid) if TRIAL_ENABLED else (None, False)
         awarded = award_referral(uid)
         if awarded:
@@ -774,7 +826,7 @@ async def callback(update,context,_q=None,_data=None):
         await show_panel(q, '✅ عضویتت تأیید شد!\n\n' + welcome_text(q.from_user.first_name or '', wallet(uid)['balance']) + note)
         await context.bot.send_message(uid, '👇 منوی اصلی از پایین در دسترسته.', reply_markup=main_reply_kb()); return
     if not await is_member(context.bot,uid):
-        await show_panel(q, 'برای ادامه باید عضو هر دو کانال باشی.',reply_markup=join_kb()); return
+        await show_panel(q, 'برای ادامه باید عضو کانال‌های زیر باشی.',reply_markup=join_kb()); return
     w=wallet(uid)
     if data=='shop:home': await show_panel(q, 'منوی اصلی',reply_markup=home_kb())
     elif data=='shop:create':
@@ -1088,6 +1140,7 @@ def sup_kb(uid=None):
     if 'gift' in p: rows.append([B('ساخت کد هدیه', callback_data='sup:gnew'), B('کدهای هدیه', callback_data='sup:glist')])
     if 'discount' in p: rows.append([B('ساخت کد تخفیف', callback_data='sup:dnew'), B('کدهای تخفیف', callback_data='sup:dlist')])
     if 'price' in p: rows.append([B('قیمت الماس', callback_data='sup:price')])
+    if 'channels' in p: rows.append([B('کانال‌های عضویت اجباری', callback_data='sup:chan')])
     if 'staff' in p: rows.append([B('مدیریت پشتیبان‌ها', callback_data='sup:staff')])
     if 'memehelp' in p: rows.append([B('دستورات میم', callback_data='sup:memehelp')])
     if 'broadcast' in p: rows.append([B('پیام همگانی', callback_data='adm:bc')])
@@ -1107,9 +1160,82 @@ def lookup_kb(target, viewer=None):
                            callback_data=f"sup:feat:{kind}:{'off' if on else 'on'}:{target}")])
     return KB(rows + [list(r) for r in sup_kb(viewer).inline_keyboard])
 
+def _chan_text():
+    chs = get_channels()
+    if chs:
+        body = '\n'.join(f'{i}. {_ch_label(ch, i)} — {url}' for i, (ch, url) in enumerate(chs, 1))
+    else:
+        body = 'هیچ کانالی تنظیم نشده؛ عضویت اجباری الان خاموشه و همه بدون عضویت می‌تونن از ربات استفاده کنن.'
+    return ('📌 کانال‌های عضویت اجباری\n\n' + body +
+            '\n\nنکته: ربات باید توی هر کانال ادمین باشه تا بتونه عضویت کاربرها رو چک کنه.')
+
+def _chan_kb():
+    chs = get_channels()
+    rows = [[B('حذف ' + _ch_label(ch, i), callback_data=f'sup:chdel:{ch}')] for i, (ch, _) in enumerate(chs, 1)]
+    if len(chs) < MAX_CHANNELS:
+        rows.append([B('افزودن کانال', callback_data='sup:chadd')])
+    rows.append([B('بازگشت به کانال‌های پیش‌فرض', callback_data='sup:chreset')])
+    rows.append([B('بستن', callback_data='sup:close')])
+    return KB(rows)
+
+_CH_USER_RE = re.compile(r'^@?([A-Za-z][A-Za-z0-9_]{3,31})$')
+_CH_LINK_RE = re.compile(r'^(?:https?://)?(?:t|telegram)\.me/([A-Za-z][A-Za-z0-9_]{3,31})/?$')
+
+async def _chan_add(context, text):
+    """(ok, پیام). ورودی: @username یا لینک t.me/username، یا برای کانال خصوصی: «آیدی‌عددی لینک‌دعوت»."""
+    toks = text.split()
+    if not toks:
+        return False, '❗️ آیدی یا لینک کانال رو بفرست (یا «لغو»).'
+    first = toks[0]
+    link = toks[1] if len(toks) > 1 else None
+    ref = None
+    mt = _CH_LINK_RE.match(first)
+    if mt:
+        ref = '@' + mt.group(1)
+    elif first.lstrip('-').isdigit() and first.startswith('-100'):
+        ref = first
+    else:
+        mu = _CH_USER_RE.match(first)
+        if mu:
+            ref = '@' + mu.group(1)
+    if not ref:
+        return False, ('❗️ ورودی معتبر نیست. برای کانال عمومی @username یا لینک t.me/username بفرست. '
+                       'برای کانال خصوصی آیدی عددی (که با -100 شروع می‌شه) و بعدش لینک دعوت رو بفرست، مثلاً:\n'
+                       '-1001234567890 https://t.me/+AbCdEf\n(یا «لغو»)')
+    try:
+        chat = await context.bot.get_chat(int(ref) if ref.lstrip('-').isdigit() else ref)
+    except Exception:
+        return False, '❗️ این کانال پیدا نشد یا ربات توش نیست. اول ربات رو توی کانال ادمین کن و دوباره بفرست (یا «لغو»).'
+    if getattr(chat, 'type', None) not in ('channel', 'supergroup'):
+        return False, '❗️ فقط کانال یا سوپرگروه قابل‌قبوله (یا «لغو»).'
+    try:
+        me = await context.bot.get_me()
+        cmb = await context.bot.get_chat_member(chat.id, me.id)
+        if cmb.status not in ('administrator', 'creator'):
+            raise ValueError
+    except Exception:
+        return False, '❗️ ربات توی این کانال ادمین نیست؛ بدون ادمین بودن نمی‌تونه عضویت کاربرها رو چک کنه. ادمینش کن و دوباره بفرست (یا «لغو»).'
+    if chat.username:
+        store, url = '@' + chat.username, 'https://t.me/' + chat.username
+    else:
+        if not link or not link.startswith('https://t.me/'):
+            return False, '❗️ این کانال خصوصیه؛ بعد از آیدی، لینک دعوتش (https://t.me/+...) رو هم بفرست (یا «لغو»).'
+        store, url = str(chat.id), link
+    cur = get_channels()
+    if any(str(c).lower() == store.lower() for c, _ in cur):
+        return False, 'این کانال از قبل توی لیسته.'
+    if len(cur) >= MAX_CHANNELS:
+        return False, f'حداکثر {MAX_CHANNELS} کانال می‌تونی داشته باشی؛ اول یکی رو حذف کن.'
+    new = cur + [(store, url)]
+    if len(_dump_channels(new)) > 200:
+        return False, '❗️ جای ذخیره‌ی این کانال نیست (لیست خیلی طولانی شده)؛ اول یکی رو حذف کن.'
+    save_channels(new)
+    return True, store
+
+
 PANEL_TEXT = ('🛟 پنل پشتیبانی\n\nدکمه‌های زیر بر اساس دسترسی‌هایی که داری نشون داده می‌شن:\n'
               '📥 رسیدها • 🎫 تیکت‌ها • 🔎 بررسی کاربر • 💎 تغییر الماس کاربر\n'
-              '🎁 کد هدیه • 🏷 کد تخفیف • 💰 قیمت الماس • 👥 مدیریت پشتیبان‌ها\n'
+              '🎁 کد هدیه • 🏷 کد تخفیف • 💰 قیمت الماس • 📌 کانال اجباری • 👥 مدیریت پشتیبان‌ها\n'
               '😂 دستورات میم • 📢 پیام همگانی')
 
 async def support_panel(update, context):
@@ -1121,7 +1247,7 @@ async def support_panel(update, context):
 
 SUP_NEED = {'pending': 'receipts', 'tickets': 'tickets', 'treply': 'tickets', 'tclose': 'tickets', 'feat': 'lookup', 'lookup': 'lookup',
             'memehelp': 'memehelp', 'bal': 'balance', 'balask': 'balance', 'gnew': 'gift', 'glist': 'gift', 'dnew': 'discount',
-            'dlist': 'discount', 'price': 'price', 'staff': 'staff', 'sadd': 'staff', 'sedit': 'staff', 'sp': 'staff', 'sdel': 'staff'}
+            'dlist': 'discount', 'price': 'price', 'chan': 'channels', 'chadd': 'channels', 'chdel': 'channels', 'chreset': 'channels', 'staff': 'staff', 'sadd': 'staff', 'sedit': 'staff', 'sp': 'staff', 'sdel': 'staff'}
 
 def _perm_kb(target, viewer):
     cur = perms_of(target); mine = perms_of(viewer)
@@ -1283,6 +1409,39 @@ async def sup_cb(update, context):
     elif act == 'price':
         context.user_data['sup_step'] = 'price'
         await q.message.reply_text(f'💰 قیمت فعلی هر الماس: {money(unit_price())} تومان\n(مثلاً ۱۰۰۰ الماس = {money(unit_price() * 1000)} تومان)\n\nقیمت جدید هر الماس رو به تومان بفرست (فقط عدد). برای لغو بنویس «لغو».')
+    elif act == 'chan':
+        context.user_data.pop('sup_step', None)
+        try:
+            await q.edit_message_text(_chan_text(), reply_markup=_chan_kb(), disable_web_page_preview=True)
+        except Exception:
+            await q.message.reply_text(_chan_text(), reply_markup=_chan_kb(), disable_web_page_preview=True)
+    elif act == 'chadd':
+        if len(get_channels()) >= MAX_CHANNELS:
+            await q.message.reply_text(f'حداکثر {MAX_CHANNELS} کانال می‌تونی داشته باشی؛ اول یکی رو حذف کن.'); return
+        context.user_data['sup_step'] = 'chadd'
+        await q.message.reply_text('📌 افزودن کانال عضویت اجباری\n\nاول ربات رو توی کانال ادمین کن، بعد یکی از اینا رو بفرست:\n'
+                                   '• کانال عمومی: @username یا لینک t.me/username\n'
+                                   '• کانال خصوصی: آیدی عددی و بعدش لینک دعوت\n  -1001234567890 https://t.me/+AbCdEf\n\n'
+                                   '⚠️ از لحظهٔ اضافه‌شدن، همهٔ کاربرها باید عضو این کانال هم بشن؛ کاربرهایی که با دعوت پاداش گرفتن و عضو نشن، پاداشِ دعوتشون کسر می‌شه.\n'
+                                   'برای لغو بنویس «لغو».')
+    elif act == 'chdel':
+        ref = (q.data or '').split(':', 2)[2] if (q.data or '').count(':') >= 2 else ''
+        cur = get_channels()
+        new = [(c, u_) for c, u_ in cur if str(c) != ref]
+        if len(new) != len(cur):
+            save_channels(new)
+            await _notify_admins(context, f'📌 {uid_} کانال {ref} رو از عضویت اجباری حذف کرد.', exclude=uid_)
+        try:
+            await q.edit_message_text(_chan_text(), reply_markup=_chan_kb(), disable_web_page_preview=True)
+        except Exception:
+            pass
+    elif act == 'chreset':
+        save_channels(list(DEFAULT_CHANNELS))
+        await _notify_admins(context, f'📌 {uid_} کانال‌های عضویت اجباری رو به پیش‌فرض برگردوند.', exclude=uid_)
+        try:
+            await q.edit_message_text(_chan_text(), reply_markup=_chan_kb(), disable_web_page_preview=True)
+        except Exception:
+            pass
     elif act == 'staff':
         context.user_data.pop('sup_step', None)
         try:
@@ -1375,7 +1534,7 @@ async def incoming(update,context):
         for k_ in ('gift_step','tk_step','tk_id','transfer_step','transfer_target','payment_plan','sup_step','self_st'):
             context.user_data.pop(k_, None)
         if not await is_member(context.bot,u.id):
-            await m.reply_text('برای استفاده از ربات، اول عضو هر دو کانال شو و بعد «عضو شدم» رو بزن.',reply_markup=join_kb())
+            await m.reply_text('برای استفاده از ربات، اول عضو کانال‌های زیر شو و بعد «عضو شدم» رو بزن.',reply_markup=join_kb())
         else:
             await callback(update, context, _q=_Shim(u, m), _data=MENU_DATA[MENU_TEXT[m.text.strip()]])
         raise ApplicationHandlerStop
@@ -1445,6 +1604,16 @@ async def incoming(update,context):
         old=unit_price(); set_setting('unit_price',int(t)); context.user_data.pop('sup_step',None)
         await m.reply_text(f'✅ قیمت هر الماس شد {money(int(t))} تومان (قبلی: {money(old)}).\n۱۰۰۰ الماس = {money(int(t)*1000)} تومان\nسفارش‌هایی که قبلاً با قیمت قبلی ثبت شدن عوض نمی‌شن.',reply_markup=sup_kb(u.id))
         await _notify_admins(context, f'💰 {u.id} قیمت هر الماس رو از {money(old)} به {money(int(t))} تومان تغییر داد.', exclude=u.id); return
+    if sst=='chadd' and has_perm(u.id,'channels') and m.text:
+        t=m.text.strip()
+        if t=='لغو':
+            context.user_data.pop('sup_step',None); await m.reply_text('لغو شد.'); return
+        ok,msg=await _chan_add(context,t)
+        if not ok:
+            await m.reply_text(msg); return
+        context.user_data.pop('sup_step',None)
+        await m.reply_text('✅ کانال '+msg+' به عضویت اجباری اضافه شد.\n\n'+_chan_text(),reply_markup=_chan_kb(),disable_web_page_preview=True)
+        await _notify_admins(context, f'📌 {u.id} کانال {msg} رو به عضویت اجباری اضافه کرد.', exclude=u.id); return
     if sst=='staffid' and has_perm(u.id,'staff') and m.text:
         t=selfbot.fa2en(m.text).strip()
         if t=='لغو':
@@ -1490,7 +1659,7 @@ async def incoming(update,context):
         await ticket_submit(m,context,u); return
     if not (m.text or m.photo or m.document): return
     if not await is_member(context.bot,u.id):
-        await m.reply_text('برای استفاده باید عضو هر دو کانال باشی.',reply_markup=join_kb()); return
+        await m.reply_text('برای استفاده باید عضو کانال‌های زیر باشی.',reply_markup=join_kb()); return
     if gs=='qty' and m.text:
         t=selfbot.fa2en(m.text).strip()
         if t=='لغو':
