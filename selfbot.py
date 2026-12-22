@@ -387,6 +387,7 @@ async def _start_client(uid):
     _sync_feat(uid)
     _sync_clock(uid)
     _sync_presence(uid)
+    _refresh_banner(uid)
     return True
 
 
@@ -2189,7 +2190,7 @@ async def send_panel(bot, uid, name=""):
     cap = _inl_caption(name, uid)
     kb = _blue(_cover_kb(uid))
     url = os.environ.get("SELF_BANNER_URL", "").strip()
-    photo = await user_banner(uid, fresh=True) or url or _banner.get("file_id")
+    photo = await user_banner(uid) or url or _banner.get("file_id")
     if photo:
         try:
             return await bot.send_photo(uid, photo=photo, caption=cap[:1024], reply_markup=kb)
@@ -2852,12 +2853,27 @@ async def _profile_photo_bytes(uid):
     return None
 
 
+_banner_jobs = {}
+
+
+def _refresh_banner(uid):
+    """ساخت بنر در پس‌زمینه؛ پنل منتظرش نمی‌مونه."""
+    t = _banner_jobs.get(uid)
+    if not t or t.done():
+        _banner_jobs[uid] = asyncio.create_task(user_banner(uid, fresh=True))
+
+
 async def user_banner(uid, fresh=False):
     """file_id بنر مخصوص این کاربر (عکس پروفایل خودش داخل دایره). اگه نشد None → بنر پیش‌فرض."""
     bot = _botref[0]
     c = _ub.get(uid)
-    if c and not fresh and time.time() - c["ts"] < 600:
+    if c and not fresh:
+        if time.time() - c["ts"] >= 600:
+            _refresh_banner(uid)
         return c["fid"]
+    if not fresh and _banner["file_id"]:
+        _refresh_banner(uid)          # فعلاً بنر پیش‌فرض؛ بنر شخصی برای دفعهٔ بعد
+        return None
     if not bot or not os.path.exists(_BASE_PATH):
         return c["fid"] if c else None
     async with _ub_lock:
@@ -2910,7 +2926,15 @@ def _blue(kb):
 
 def _cover_kb(uid):
     """صفحهٔ اول پنل: فقط یک دکمه."""
-    return KB([[B("دستورات سلف", callback_data="self:cmds", style="primary")]])
+    rows = [[B("دستورات سلف", callback_data="self:cmds", style="primary")]]
+    # پنل اینلاین دکمهٔ web_app قبول نمی‌کنه؛ برای همین مینی‌اپ با لینک باز می‌شه
+    link = os.environ.get("SELF_MINIAPP_LINK", "").strip()
+    uname = getattr(_botref[0], "username", "") if _botref[0] else ""
+    if not link and uname:
+        link = f"https://t.me/{uname}?startapp"
+    if link:
+        rows.append([B("📱 ورود به مینی‌اپ", url=link, style="success")])
+    return KB(rows)
 
 
 def _inl_caption(name, uid=None):
@@ -3250,7 +3274,7 @@ async def send_inline_panel(uid, ev):
     if not client or not uname:
         return False
     try:
-        await user_banner(uid, fresh=True)     # بنر شخصی از قبل آماده بشه تا پنل سریع بیاد
+        t0 = time.monotonic()
         res = await client.inline_query(uname, "panel", entity=ev.chat_id)
         if not res:
             return False
@@ -3258,6 +3282,8 @@ async def send_inline_panel(uid, ev):
         _panel_ctx[uid] = {"chat": ev.chat_id, "reply": ev.reply_to_msg_id if ev.is_reply else None}
         if sent is not None:
             _panel_msg[uid] = (ev.chat_id, sent.id)
+        if time.monotonic() - t0 > 2:
+            logger.warning("self panel slow %s: %.1fs", uid, time.monotonic() - t0)
         try:
             await ev.delete()
         except Exception:  # noqa: BLE001
@@ -3367,7 +3393,7 @@ def register(app, admin_ids):
     ADMIN_IDS.clear()
     ADMIN_IDS.update(admin_ids)
     app.add_handler(CommandHandler("self", cmd_self), group=-5)
-    app.add_handler(InlineQueryHandler(on_inline_query), group=-5)
+    app.add_handler(InlineQueryHandler(on_inline_query, block=False), group=-5)
     app.add_handler(CallbackQueryHandler(cb_inline, pattern=r"^selfi:"), group=-5)
     app.add_handler(CallbackQueryHandler(cb_user, pattern=r"^self:"), group=-5)
     app.add_handler(CallbackQueryHandler(cb_admin, pattern=r"^selfa:"), group=-5)
