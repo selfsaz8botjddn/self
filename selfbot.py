@@ -76,6 +76,10 @@ def KeyboardButton(text, **kw):
 
 logger = logging.getLogger(__name__)
 
+# لاگ‌های پرتکرار (چند خط در ثانیه) فقط در حد هشدار چاپ می‌شن
+for _noisy in ("telethon", "apscheduler", "httpx", "httpcore"):
+    logging.getLogger(_noisy).setLevel(logging.WARNING)
+
 MAX_SLOTS = 3
 MAX_DELAY = 3600
 MIN_AUTO = 5      # تایمر >= این مقدار یعنی حالت خودکار: هر N ثانیه کلمه رو خودش توی گپ می‌گه
@@ -281,7 +285,16 @@ async def stop_client(uid, logout=False, restore=False):
                 pass
 
 
+_start_locks = {}
+
+
 async def start_client(uid):
+    # قفل: نگهبان و دکمه‌های پنل هم‌زمان دو اتصال با یک نشست نسازن
+    async with _start_locks.setdefault(uid, asyncio.Lock()):
+        return await _start_client(uid)
+
+
+async def _start_client(uid):
     if not configured():
         return False
     from telethon import TelegramClient, events
@@ -296,8 +309,9 @@ async def start_client(uid):
                  if hasattr(_te, n))
     client = None
     try:
-        client = TelegramClient(StringSession(dec(row.session_enc)), API_ID, API_HASH)
-        await client.connect()
+        client = TelegramClient(StringSession(dec(row.session_enc)), API_ID, API_HASH,
+                                connection_retries=None, retry_delay=5, auto_reconnect=True)
+        await asyncio.wait_for(client.connect(), 60)
         me = await client.get_me()
         if me is None:
             raise _te.AuthKeyUnregisteredError(None)
@@ -809,6 +823,56 @@ def _feat_panel(uid, kind):
     return t, KB(rows)
 
 
+def _enabled_ids():
+    s = get_session()
+    try:
+        return [r.user_id for r in s.query(SelfAccess).filter(
+            SelfAccess.enabled.is_(True), SelfAccess.session_enc.isnot(None)).all()]
+    finally:
+        s.close()
+
+
+async def _alive(client):
+    from telethon import errors
+    from telethon.tl.functions.updates import GetStateRequest
+    if not client.is_connected():
+        return False
+    try:
+        await asyncio.wait_for(client(GetStateRequest()), 30)
+    except errors.FloodWaitError:
+        return True
+    except Exception as e:  # noqa: BLE001
+        logger.warning("self health check: %s %s", type(e).__name__, e)
+        return False
+    return True
+
+
+async def _watchdog():
+    """هر دقیقه: سلفی که قطع شده یا جواب نمی‌ده خودکار دوباره وصل می‌شه."""
+    fails = {}
+    while True:
+        await asyncio.sleep(60)
+        try:
+            for uid in _enabled_ids():
+                client = _clients.get(uid)
+                if client and await _alive(client):
+                    fails.pop(uid, None)
+                    continue
+                fails[uid] = fails.get(uid, 0) + 1
+                # کلاینتِ موجود بعد از ۳ خطای پشت‌سرهم، و کلاینتِ ناموجود بعد از ۲ دور ری‌استارت می‌شه
+                # (تا وسط «قطع اتصال» دوباره وصلش نکنه)
+                if fails[uid] < (3 if client else 2):
+                    continue
+                logger.warning("self watchdog: restarting %s", uid)
+                if await start_client(uid):
+                    fails.pop(uid, None)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("self watchdog: %s", e)
+
+
+_watchdog_task = [None]
+
+
 async def start_all(app):
     _bot_id[0] = app.bot.id
     _botref[0] = app.bot
@@ -843,6 +907,7 @@ async def start_all(app):
                     break
                 await asyncio.sleep(20)
             await asyncio.sleep(1.5)
+        _watchdog_task[0] = asyncio.create_task(_watchdog())
     asyncio.create_task(_go())
 
 
@@ -918,26 +983,39 @@ def build_first_name(base_first, clock_txt=None, limit=64):
     return (base_first.rstrip() + " " + clock_txt) if base_first else clock_txt
 
 
+_PCACHE = {}      # uid -> (زمان خوندن، متن JSON)
+_PCACHE_TTL = 30
+
+
 def _pget(uid):
+    hit = _PCACHE.get(uid)
+    if hit and time.monotonic() - hit[0] < _PCACHE_TTL:
+        return json.loads(hit[1])
     s = get_session()
     try:
         r = s.get(SelfProfile, uid)
-        return json.loads(r.data or "{}") if r else {}
-    except Exception:
-        return {}
+        raw = (r.data if r else None) or "{}"
+        data = json.loads(raw)
+        _PCACHE[uid] = (time.monotonic(), raw)
+        return data
+    except Exception as e:  # noqa: BLE001
+        logger.warning("self profile read %s: %s", uid, e)
+        return json.loads(hit[1]) if hit else {}
     finally:
         s.close()
 
 
 def _pput(uid, d):
+    raw = json.dumps(d, ensure_ascii=False)
     s = get_session()
     try:
         r = s.get(SelfProfile, uid)
         if not r:
             r = SelfProfile(user_id=uid)
             s.add(r)
-        r.data = json.dumps(d, ensure_ascii=False)
+        r.data = raw
         s.commit()
+        _PCACHE[uid] = (time.monotonic(), raw)
     finally:
         s.close()
 
@@ -2058,12 +2136,12 @@ def _sync_presence(uid):
 async def _mirror_typing(uid, client, update):
     """وقتی هر کاربری در هر گفت‌وگویی تایپ می‌کند، تایپینگ را در مقصد انتخابی نشان بده."""
     try:
+        from telethon.tl.types import UpdateUserTyping, UpdateChatUserTyping, UpdateChannelUserTyping
+        if not isinstance(update, (UpdateUserTyping, UpdateChatUserTyping, UpdateChannelUserTyping)):
+            return      # بقیهٔ آپدیت‌ها اصلاً به دیتابیس نیاز ندارن
         d = _pget(uid)
         target = d.get("typing_target_id")
         if not d.get("typing_mode") or not target:
-            return
-        from telethon.tl.types import UpdateUserTyping, UpdateChatUserTyping, UpdateChannelUserTyping
-        if not isinstance(update, (UpdateUserTyping, UpdateChatUserTyping, UpdateChannelUserTyping)):
             return
         # محدودسازی نرخ: از ایجاد درخواست‌های پیاپی در گروه‌های شلوغ جلوگیری می‌کند.
         now = time.monotonic()
@@ -3279,6 +3357,7 @@ async def _admin_input(update, context, action, text):
                 if wk:
                     s.delete(wk)
             s.commit()
+            _PCACHE.pop(uid, None)
         finally:
             s.close()
         await update.message.reply_text(f"🗑 سلف {uid} کامل حذف شد.", reply_markup=admin_menu_kb())
